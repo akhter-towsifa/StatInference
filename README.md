@@ -250,5 +250,6 @@ pip install pyyaml numpy luigi==3.8.1 law==0.1.21 pytest
 PYTHONPATH=$PWD python -m pytest -q StatInference/test/test_law_chain.py \
     StatInference/test/test_card_eras.py StatInference/test/test_shape_plots.py \
     StatInference/test/test_card_config.py StatInference/test/test_external_limits.py \
-    StatInference/test/test_storage_keys.py StatInference/test/test_nonresonant.py
+    StatInference/test/test_storage_keys.py StatInference/test/test_nonresonant.py \
+    StatInference/test/test_multivalue_lnn.py
 ```
