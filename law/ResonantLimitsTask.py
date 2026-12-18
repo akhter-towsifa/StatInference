@@ -40,6 +40,11 @@ class ResonantLimitsTask(CardTask):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # MergeResonantLimits builds the ResonantLimits fits itself, out of reach of
+        # req(): --workflow gets to them through the configuration. Set here, in the
+        # process that schedules: with several workers luigi runs run() in a forked
+        # process, and the fits are built back in the scheduling one.
+        set_dhi_workflow(self.workflow)
         if not self.all_cards and self.is_nonresonant(self.this_card):
             raise ValueError(
                 f"{self.get_task_family()}: card '{self.this_card}' has no model parameters, "
@@ -245,9 +250,6 @@ class ResonantLimitsTask(CardTask):
         # *and* its members -- x_hh_bbww_DL_run3_1D.yaml does -- that counted every
         # 2022-2023BPix event twice, and the result was one over-strong limit per mass
         # rather than the per-era limits get_all_eras() describes.
-        # MergeResonantLimits builds the ResonantLimits fits itself, out of reach of req():
-        # --workflow gets to them through the configuration.
-        set_dhi_workflow(self.workflow)
         merges = {
             e: MergeResonantLimits(version=self.version, datacards=tuple(cards))
             for e, cards in era_cards.items()

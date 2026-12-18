@@ -10,6 +10,8 @@ default. A `--ResonantLimits-workflow` / `--PullsAndImpacts-workflow` given expl
 command line still wins: luigi ranks the command line above the configuration.
 """
 
+import os
+
 import law
 import luigi
 
@@ -54,3 +56,23 @@ def set_dhi_option(task, name, value):
     if not config.has_section(task):
         config.add_section(task)
     config.set(task, name, str(value))
+
+
+def ensure_combine_src(environ=None):
+    """Set COMBINE_SRC to FLAF's standalone combine ($FLAF_COMBINE_PATH) when neither
+    CMSSW_BASE nor COMBINE_SRC is set, and return what it is then (None if it stays unset).
+
+    dhi's HH models always build combine's SMHiggsBuilder, which finds its Higgs data
+    tables (data/lhc-hxswg) through one of the two and raises without them; FLAF's
+    environment exports neither for its own combine. Set in the process that schedules,
+    before luigi forks its workers, so every dhi command started from this `law run`
+    inherits it. It does not reach dhi jobs on HTCondor, which set up their own environment.
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get("CMSSW_BASE") or environ.get("COMBINE_SRC"):
+        return environ.get("COMBINE_SRC")
+    combine = environ.get("FLAF_COMBINE_PATH")
+    if not combine or not os.path.isdir(os.path.join(combine, "data", "lhc-hxswg")):
+        return None
+    environ["COMBINE_SRC"] = combine
+    return combine

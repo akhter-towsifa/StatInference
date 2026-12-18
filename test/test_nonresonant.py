@@ -99,6 +99,8 @@ class ScratchAnalysis(unittest.TestCase):
 
     def setUp(self):
         fx.clear_process_caches()
+        nonres_module._no_background_owner.clear()
+        nonres_module.set_dhi_option("CreateWorkspace", "custom_args", None)
 
     def task(self, cls, eras=fx.ERAS, **kwargs):
         return cls(version=VERSION, era=eras, hists_version=HISTS_VERSION, **kwargs)
@@ -369,6 +371,42 @@ class StagingSource(ScratchAnalysis):
         )
 
 
+class CombineSrc(unittest.TestCase):
+    """ensure_combine_src: COMBINE_SRC for the HH model's SMHiggsBuilder, from FLAF's own
+    combine, only when neither it nor CMSSW_BASE is set."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="statinference_combine_src_")
+        os.makedirs(os.path.join(self.tmp, "data", "lhc-hxswg"))
+        self.ensure = sys.modules[
+            fx.si.NonResonantLimitsTask.__module__
+        ].ensure_combine_src
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_set_from_flaf_combine(self):
+        env = {"FLAF_COMBINE_PATH": self.tmp}
+        self.assertEqual(self.ensure(env), self.tmp)
+        self.assertEqual(env["COMBINE_SRC"], self.tmp)
+
+    def test_an_existing_setting_wins(self):
+        for env in (
+            {"FLAF_COMBINE_PATH": self.tmp, "COMBINE_SRC": "/elsewhere"},
+            {"FLAF_COMBINE_PATH": self.tmp, "CMSSW_BASE": "/cmssw"},
+        ):
+            with self.subTest(env=dict(env)):
+                before = dict(env)
+                self.ensure(env)
+                self.assertEqual(env, before)
+
+    def test_left_unset_without_a_usable_combine(self):
+        for env in ({}, {"FLAF_COMBINE_PATH": os.path.join(self.tmp, "absent")}):
+            with self.subTest(env=dict(env)):
+                self.assertIsNone(self.ensure(env))
+                self.assertNotIn("COMBINE_SRC", env)
+
+
 class Refused(ScratchAnalysis):
     """Card configurations refused when a task is constructed."""
 
@@ -578,6 +616,27 @@ class LimitsRun(ScratchAnalysis):
                 )
                 self.assertEqual(result["allow_no_background"], expected)
                 shutil.rmtree(os.path.join(self.tmp, "data"), ignore_errors=True)
+
+    def test_no_background_is_set_at_construction(self):
+        # luigi runs run() in a forked process with several workers, and the dhi tasks
+        # are built back in the scheduling one: the setting has to be made there
+        config = nonres_module.luigi.configuration.get_config()
+        self.set_card("allow_no_background: true\n")
+        self.task(fx.si.NonResonantLimitsTask)
+        self.assertEqual(
+            config.get("CreateWorkspace", "custom_args", None),
+            nonres_module.NO_BACKGROUND_ARGS,
+        )
+        self.set_card()
+        nonres_module._no_background_owner.clear()
+        self.task(fx.si.NonResonantLimitsTask)
+        self.assertIsNone(config.get("CreateWorkspace", "custom_args", None))
+
+    def test_cards_disagreeing_on_no_background_are_refused(self):
+        nonres_module._no_background_owner["another_card"] = True
+        with self.assertRaises(ValueError) as raised:
+            self.task(fx.si.NonResonantLimitsTask)
+        self.assertIn("run these cards separately", str(raised.exception))
 
     def test_a_quantile_dhi_left_nan(self):
         with self.assertRaises(RuntimeError) as raised:

@@ -11,7 +11,7 @@ from dhi.tasks.limits import MergeUpperLimits
 
 from .StatInferenceTask import CardTask
 from .CreateDatacardsTask import CreateDatacardsTask
-from .dhi_workflow import set_dhi_option, set_dhi_workflow
+from .dhi_workflow import ensure_combine_src, set_dhi_option, set_dhi_workflow
 
 # Key of the cross-era combination in limits.json, next to the era names, and the name of
 # its datacards directory. The directory name is the one ResonantLimitsTask uses too; its
@@ -45,6 +45,12 @@ DHI_QUANTILES = (
 
 # The dhi tasks a non-resonant limit builds that are workflows: --workflow reaches them.
 DHI_LIMIT_WORKFLOWS = ("UpperLimits", "CreateWorkspace")
+
+# text2workspace's option for allow_no_background, and the card that set it in this process
+# (None: no card asked for it): the dhi setting is process-wide, so two cards of one run
+# that disagree are refused rather than one of them silently taking the other's setting.
+NO_BACKGROUND_ARGS = "--X-allow-no-background"
+_no_background_owner = {}
 
 # The card keys that relax this task's checks, each a YAML boolean (a quoted 'false' is
 # not one, and is refused rather than read as true).
@@ -145,6 +151,7 @@ class NonResonantLimitsTask(CardTask):
         # With every card, CardTask builds the per-card tasks, which check each card here.
         if not self.all_cards:
             self.check_card(self.this_card)
+            self.configure_dhi()
 
     def check_card(self, card):
         """Refuse, at construction, a card this task cannot do as asked."""
@@ -291,22 +298,34 @@ class NonResonantLimitsTask(CardTask):
             unblinded=self.unblinded,
         )
 
-    def configure_dhi(self, label):
+    def configure_dhi(self):
         """The settings of the dhi tasks built inside MergeUpperLimits, out of reach of
-        req(): --workflow, and allow_no_background, which lets text2workspace accept a
-        datacard bin (channel x category) with no background. Without it the check stays,
-        but it is made per datacard bin, not per histogram bin: a histogram bin without
-        background is not caught either way."""
+        req(), through luigi's configuration: --workflow, and allow_no_background, which
+        lets text2workspace accept a datacard bin (channel x category) with no background.
+        Without it the check stays, but it is made per datacard bin, not per histogram
+        bin: a histogram bin without background is not caught either way.
+
+        Set when the task is constructed, in the process that schedules: with several
+        workers luigi runs run() in a forked process, and the dhi tasks MergeUpperLimits
+        requires are built back in the scheduling one, which a setting made in run() never
+        reaches."""
         set_dhi_workflow(self.workflow, tasks=DHI_LIMIT_WORKFLOWS)
-        if self.card_flags()["allow_no_background"]:
-            print(
-                f"WARNING: {self.get_task_family()}: {label}: text2workspace runs with "
-                "--X-allow-no-background (allow_no_background); a bin without background "
-                "enters the fit as a signal-only term"
+        # the HH model's SMHiggsBuilder needs it (see ensure_combine_src)
+        ensure_combine_src()
+        wanted = self.card_flags()["allow_no_background"]
+        other = {c: w for c, w in _no_background_owner.items() if c != self.this_card}
+        if any(w != wanted for w in other.values()):
+            raise ValueError(
+                f"{self.get_task_family()}: card '{self.this_card}' "
+                f"{'sets' if wanted else 'does not set'} allow_no_background, unlike "
+                f"{', '.join(sorted(c for c, w in other.items() if w != wanted))} in the "
+                "same run; dhi takes it for the whole process, so run these cards "
+                "separately (--card)"
             )
-            set_dhi_option("CreateWorkspace", "custom_args", "--X-allow-no-background")
-        else:
-            set_dhi_option("CreateWorkspace", "custom_args", None)
+        _no_background_owner[self.this_card] = wanted
+        set_dhi_option(
+            "CreateWorkspace", "custom_args", NO_BACKGROUND_ARGS if wanted else None
+        )
 
     def limits_from_dhi(self, data, label):
         """{"expected": {quantile: limit}, "observed": limit or None} of dhi's merged
@@ -364,7 +383,12 @@ class NonResonantLimitsTask(CardTask):
             os.path.join(out_dc_dir.path, "datacard_combined.txt"),
         )
 
-        self.configure_dhi(self.this_card)
+        if self.card_flags()["allow_no_background"]:
+            print(
+                f"WARNING: {self.get_task_family()}: {self.this_card}: text2workspace runs "
+                f"with {NO_BACKGROUND_ARGS} (allow_no_background); a bin without "
+                "background enters the fit as a signal-only term"
+            )
         fits = {era: self.dhi_limits(card) for era, card in era_cards.items()}
         # With a single top-level era its own limit already is the combination.
         if len(top_level) > 1:

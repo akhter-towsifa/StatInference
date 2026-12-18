@@ -186,7 +186,12 @@ task's kind, and the per-card checks of `NonResonantLimitsTask` below.
   strength `r` at the SM couplings, for each card era and for the combination of its
   top-level eras, through dhi (`MergeUpperLimits` with the card's `hh_model`, a one-point
   scan of `kl` at 1), as `ResonantLimitsTask` does its fits. `--workflow` reaches dhi's
-  `UpperLimits` and `CreateWorkspace`. It writes
+  `UpperLimits` and `CreateWorkspace`. These dhi settings are made when the task is
+  constructed, in the process that schedules (with several workers luigi runs `run()` in a
+  forked process, which the dhi tasks never see). The task also points `COMBINE_SRC` at
+  FLAF's own combine (`$FLAF_COMBINE_PATH`) when neither it nor `CMSSW_BASE` is set: the HH
+  models' `SMHiggsBuilder` needs it for combine's Higgs data tables. Both reach the dhi
+  commands of the `law run` itself, not dhi jobs on HTCondor. It writes
   `NonResonantLimitsTask/<card>/combined/<blinded|unblinded>/limits.json`:
 
   ```json
@@ -210,7 +215,9 @@ task's kind, and the per-card checks of `NonResonantLimitsTask` below.
   makes the task raise, unless the card sets `allow_incomplete_limits: true`. Then the
   whole expected set (or the observed limit) is recorded as `null`, with a warning.
 - **`allow_no_background: true`** passes `--X-allow-no-background` to dhi's
-  `text2workspace.py` (`[CreateWorkspace] custom_args`, set for the process), which accepts a datacard bin (channel × category) without
+  `text2workspace.py` (`[CreateWorkspace] custom_args`, set for the whole process, so two
+  cards of one run that disagree on it are refused), which accepts a datacard bin (channel ×
+  category) without
   background; the bin enters the fit as a signal-only term. It prints a warning and is
   recorded in `limits.json`. The check it lifts is per datacard bin: a histogram bin
   without background is not caught either way. Such a card also needs
