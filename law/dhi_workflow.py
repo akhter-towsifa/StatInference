@@ -31,14 +31,26 @@ def dhi_workflow_args(workflow):
     return args
 
 
-def set_dhi_workflow(workflow):
-    """Give the dhi workflows built in this process `workflow` (nothing if not given), through
-    luigi's configuration -- what `[luigi_ResonantLimits] workflow: ...` in law.cfg does.
+def set_dhi_workflow(workflow, tasks=DHI_WORKFLOW_TASKS):
+    """Give the dhi workflows `tasks` built in this process `workflow` (nothing if not
+    given), through luigi's configuration -- what `[luigi_ResonantLimits] workflow: ...` in
+    law.cfg does.
     """
     if not _given(workflow):
         return
+    for task in tasks:
+        set_dhi_option(task, "workflow", str(workflow))
+
+
+def set_dhi_option(task, name, value):
+    """Set parameter `name` of the dhi task family `task` built in this process to `value`
+    through luigi's configuration, or remove a value set before when `value` is None. For a
+    task built inside dhi, out of reach of req()."""
     config = luigi.configuration.get_config()
-    for task in DHI_WORKFLOW_TASKS:
-        if not config.has_section(task):
-            config.add_section(task)
-        config.set(task, "workflow", str(workflow))
+    if value is None:
+        if config.has_section(task) and config.has_option(task, name):
+            config.remove_option(task, name)
+        return
+    if not config.has_section(task):
+        config.add_section(task)
+    config.set(task, name, str(value))

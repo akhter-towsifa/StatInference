@@ -40,6 +40,7 @@ _HEAVY_MODULES = [
     "dhi.tasks",
     "dhi.tasks.resonant",
     "dhi.tasks.pulls_impacts",
+    "dhi.tasks.limits",
 ]
 
 
@@ -126,12 +127,16 @@ def card(preprocess):
 
 #: a non-resonant card (no model parameters): one point per era, whose mass is None
 NONRES_VARIABLE = "DNN_nonres"
+#: the HH physics model of the non-resonant card
+HH_MODEL = "dhi.models.hh_model_NNLOFix_13p6.model_default"
+
 NONRES_CARD = f"""
 analysis: test
 type: nonresonant
 model:
   parameters: [ ]
   input_file_pattern: ${{ERA}}/{NONRES_VARIABLE}/{NONRES_VARIABLE}.root
+hh_model: {HH_MODEL}
 eras: [ {GROUP}, {ERA_A}, {ERA_C} ]
 era_groups:
   {GROUP}: [ {ERA_A}, {ERA_B} ]
@@ -162,7 +167,9 @@ fs_HistTuple: {store}/hists
 histTuple_flavor: default
 histTuple_flavors:
   default:
-    variables: [ DNN_m300_vs_HME, DNN_m500_vs_HME ]
+    variables: [ DNN_m300_vs_HME, DNN_m500_vs_HME, """
+    + NONRES_VARIABLE
+    + """ ]
     fullResolution_variables: []
 StatInference:
   config: {card}

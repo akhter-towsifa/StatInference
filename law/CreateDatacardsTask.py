@@ -326,9 +326,8 @@ class CreateDatacardsTask(StatInferenceTask, HTCondorWorkflow, law.LocalWorkflow
                 ]
                 for channel in cfg["channels"]
             ]
-            out = os.path.join(
-                plots_dir, f"{variable}_{region.replace('/', '_')}_{base}_grid.pdf"
-            )
+            name = "_".join(p for p in (variable, region.replace("/", "_"), base) if p)
+            out = os.path.join(plots_dir, f"{name}_grid.pdf")
             if self._stitch_grid(panels, out):
                 print(f"Wrote grid {out}")
 
@@ -405,9 +404,9 @@ class CreateDatacardsTask(StatInferenceTask, HTCondorWorkflow, law.LocalWorkflow
                     # the grid keep the datacard bin's name.
                     in_region, _, in_cat = directory.rpartition("/")
                     keys.append(f"{channel}:{in_cat}:{in_region}")
-                    output = os.path.join(
-                        plots_dir, f"{variable}_{channel}_{region}_{cat}.pdf"
-                    )
+                    # a category read without a region has none in its name either
+                    name = "_".join(p for p in (variable, channel, region, cat) if p)
+                    output = os.path.join(plots_dir, f"{name}.pdf")
                     outputs.append(output)
                     panel_of_key[f"{channel}:{cat}:{region}"] = output
             if not keys:

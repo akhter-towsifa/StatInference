@@ -963,6 +963,23 @@ class DatacardMaker:
                 hist.SetBinError(n, nominal.GetBinError(n))
             return
 
+        if solution.has_negative_integral and solution.accepted:
+            # allow_negative_integral on a nominal shape. Its negative total cannot go into
+            # the datacard as it is: CombineHarvester takes the integral as the rate and
+            # writes the shape scaled by it, so every bin would come out flipped in sign
+            # (and text2workspace checks rate against shape only for a positive rate). The
+            # process enters this bin empty instead, as a zero integral does; the Asimov
+            # data_obs, summed from these same shapes, then agrees with it.
+            print(
+                f"WARNING: {channel}/{category}/{process.hist_name} ({era}): integral "
+                f"{solution.integral:.4g} < 0, allowed by allow_negative_integral; the "
+                "process enters this bin empty"
+            )
+            for n in range(0, hist.GetNbinsX() + 2):
+                hist.SetBinContent(n, 0.0)
+                hist.SetBinError(n, 0.0)
+            return
+
         if not solution.accepted:
             axis = hist.GetXaxis()
             bins_edges = [
@@ -1050,6 +1067,15 @@ class DatacardMaker:
                 )
 
             shape = self.getShape(process, era, channel, category, model_params)
+            # CombineHarvester would write a negative-integral shape flipped in sign (see
+            # resolveOrRaiseNegativeBins). A background allowed one is emptied there; a
+            # signal's nominal shape is not validated, so it is caught here.
+            if shape is not None and shape.Integral() < 0:
+                raise RuntimeError(
+                    f"{era}/{channel}/{category}/{process.hist_name}: the nominal shape has "
+                    f"a negative integral ({shape.Integral():.4g}), which cannot be written "
+                    "to a datacard"
+                )
             shape_set = False
 
             def setShape(p):

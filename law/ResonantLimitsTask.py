@@ -128,6 +128,7 @@ class ResonantLimitsTask(CardTask):
         existing --multi-datacards invocations keep working unchanged.
         """
         local_dir = self.datacards_dir(era)
+        self.check_staging_source(local_dir, remote_targets)
         local_target = law.LocalDirectoryTarget(local_dir)
         # Re-staged on every run, including the re-entry after the yield below. The
         # copy is small (~30 MB) and unconditional refresh is what keeps the mirror

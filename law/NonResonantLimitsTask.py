@@ -2,23 +2,109 @@ import glob
 import json
 import law
 import luigi
+import math
 import os
 import shutil
 import subprocess
-import tempfile
 
-from StatInference.common.tools import importROOT
+from dhi.tasks.limits import MergeUpperLimits
 
 from .StatInferenceTask import CardTask
 from .CreateDatacardsTask import CreateDatacardsTask
+from .dhi_workflow import set_dhi_option, set_dhi_workflow
 
 # Key of the cross-era combination in limits.json, next to the era names, and the name of
-# its datacards directory (as ResonantLimitsTask's). A card may not declare an era of this
-# name -- __init__ refuses one -- so the two never collide.
+# its datacards directory. The directory name is the one ResonantLimitsTask uses too; its
+# own internal key is "__combined__". A card may not declare an era of this name --
+# __init__ refuses one -- so the two never collide.
 COMBINED_KEY = "combined"
 
 # combine's quantileExpected of each expected limit, by the name it is stored under
 EXPECTED_QUANTILES = {"2.5": 0.025, "16": 0.16, "50": 0.5, "84": 0.84, "97.5": 0.975}
+
+# The upper end of AsymptoticLimits' search for a limit: 200 * rMax, with the HH models' r
+# in [-20, 20]. A limit at it is where the search stopped, not a limit.
+LIMIT_SEARCH_CAP = 200 * 20
+
+# The card key naming the HH physics model of the limit, in dhi's form
+# (module.model_name[@option...]), e.g. dhi.models.hh_model_NNLOFix_13p6.model_default.
+HH_MODEL_KEY = "hh_model"
+
+# The point the limit is computed at: the SM couplings, with r the HH signal strength there.
+SM_POINT = "kl,1,1,1"
+
+# The quantiles of dhi's merged limits, (quantileExpected, field), as UpperLimits.load_limits
+# fills them.
+DHI_QUANTILES = (
+    (0.5, "limit"),
+    (0.84, "limit_p1"),
+    (0.16, "limit_m1"),
+    (0.975, "limit_p2"),
+    (0.025, "limit_m2"),
+)
+
+# The dhi tasks a non-resonant limit builds that are workflows: --workflow reaches them.
+DHI_LIMIT_WORKFLOWS = ("UpperLimits", "CreateWorkspace")
+
+# The card keys that relax this task's checks, each a YAML boolean (a quoted 'false' is
+# not one, and is refused rather than read as true).
+CARD_FLAGS = ("allow_no_background", "allow_incomplete_limits")
+
+
+def card_flag(config, name, where):
+    """A boolean card key of CARD_FLAGS, False when unset."""
+    value = config.get(name, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{where}: '{name}' must be true or false, not {value!r}")
+    return value
+
+
+def parse_limits(values, observed, tolerate, where):
+    """The limits of [(quantileExpected, limit)] as combine wrote them.
+
+    combine commits each expected quantile as soon as it is computed, and a quantile it
+    fails on is simply missing; a limit at LIMIT_SEARCH_CAP is where its search stopped.
+    The quantiles left from an incomplete set are not limits either. So the set is
+    complete, or the task raises -- unless the card allows incomplete limits
+    (`allow_incomplete_limits`, the integration CI's few events), where the whole expected
+    set is then recorded as null, with a warning, as is a missing or capped observed limit.
+    """
+    expected = {}
+    for name, quantile in EXPECTED_QUANTILES.items():
+        matches = [v for q, v in values if abs(q - quantile) < 1e-3]
+        expected[name] = matches[0] if matches else None
+    observed_values = [v for q, v in values if q == -1]
+    obs = observed_values[0] if observed and observed_values else None
+
+    def capped(v):
+        return v is not None and v >= LIMIT_SEARCH_CAP * (1 - 1e-6)
+
+    problems = [
+        f"expected {n}%: not computed" for n, v in expected.items() if v is None
+    ]
+    problems += [
+        f"expected {n}%: {v} at the search cap {LIMIT_SEARCH_CAP}"
+        for n, v in expected.items()
+        if capped(v)
+    ]
+    if observed and obs is None:
+        problems.append("observed: not computed")
+    elif capped(obs):
+        problems.append(f"observed: {obs} at the search cap {LIMIT_SEARCH_CAP}")
+    if not problems:
+        return {"expected": expected, "observed": obs}
+    message = f"{where}: combine did not produce valid limits ({'; '.join(problems)})"
+    if not tolerate:
+        raise RuntimeError(
+            message + "; see combine's output above. A card can accept this with "
+            "'allow_incomplete_limits: true' (meant for integration-test cards)."
+        )
+    print(f"WARNING: {message}; recorded as null (allow_incomplete_limits)")
+    expected_ok = not any(v is None or capped(v) for v in expected.values())
+    return {
+        "expected": expected if expected_ok else {n: None for n in expected},
+        "observed": None if obs is None or capped(obs) else obs,
+    }
 
 
 class NonResonantLimitsTask(CardTask):
@@ -27,14 +113,16 @@ class NonResonantLimitsTask(CardTask):
     limits of every non-resonant card (see CardTask); resonant cards are left out, they
     have ResonantLimitsTask.
 
-    A non-resonant card has no mass to scan, so this is one asymptotic CLs limit per era:
-    text2workspace.py with combine's default physics model, whose only POI is `r`, scaling
-    every signal process of the card together, and `combine -M AsymptoticLimits` on it.
-    No HH model is applied; the limits are on `r` in the units the signal templates are
-    normalised to. Blinded (Asimov, a-priori background) unless --unblinded.
+    A non-resonant card has no mass to scan: the limit is one asymptotic CLs limit on the
+    HH signal strength `r` at the SM couplings, per era and for the combination, with the
+    card's HH physics model (`hh_model`). dhi computes it (MergeUpperLimits, a one-point scan
+    of kl at 1), as ResonantLimitsTask's fits: its datacard step drops the signals outside the
+    model's sample basis, and the coupling samples enter through the model's interpolation.
 
-    combine runs here rather than through dhi: dhi's UpperLimits always scans a parameter
-    other than its POI, and without an HH model there is none to scan.
+    Blinded (background-only Asimov, a-priori) unless --unblinded, and the two modes write
+    separate outputs. An incomplete or capped set of limits raises, unless the card sets
+    allow_incomplete_limits; allow_no_background lets a bin without background into the
+    fit. Both are recorded in limits.json, with the model.
     """
 
     # Not a workflow itself. The parameter exists so that --workflow reaches the
@@ -44,29 +132,76 @@ class NonResonantLimitsTask(CardTask):
 
     unblinded = luigi.BoolParameter(
         default=False,
-        description="also compute the observed limit; default: blinded, expected only",
+        description="fit the data: also compute the observed limit, with the expected band "
+        "taken after the fit to data (a-posteriori); default: blinded, expected limits "
+        "only, from the background-only Asimov dataset (a-priori). Refused for a card "
+        "whose data_obs is Asimov. Written to its own output, apart from the blinded one",
     )
 
     check_card_eras = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if not self.all_cards and not self.is_nonresonant(self.this_card):
+        # With every card, CardTask builds the per-card tasks, which check each card here.
+        if not self.all_cards:
+            self.check_card(self.this_card)
+
+    def check_card(self, card):
+        """Refuse, at construction, a card this task cannot do as asked."""
+        family = self.get_task_family()
+        if not self.is_nonresonant(card):
             raise ValueError(
-                f"{self.get_task_family()}: card '{self.this_card}' has model parameters, so "
-                "it is resonant: its limits are ResonantLimitsTask's"
+                f"{family}: card '{card}' has model parameters, so it is resonant: its "
+                "limits are ResonantLimitsTask's"
             )
-        if not self.all_cards and COMBINED_KEY in self.get_all_eras(self.this_card):
+        if COMBINED_KEY in self.get_all_eras(card):
             raise ValueError(
-                f"{self.get_task_family()}: card '{self.this_card}' declares an era named "
-                f"'{COMBINED_KEY}', which is the name of the cross-era combination"
+                f"{family}: card '{card}' declares an era named '{COMBINED_KEY}', which is "
+                "the name of the cross-era combination"
             )
+        config = self.get_config_data(card)
+        where = self.datacard_config_path(card)
+        for flag in CARD_FLAGS:
+            card_flag(config, flag, where)
+        hh_model = config.get(HH_MODEL_KEY)
+        if not isinstance(hh_model, str) or not hh_model.strip():
+            raise ValueError(
+                f"{where}: a card without model parameters needs '{HH_MODEL_KEY}', the HH "
+                "physics model of its limit (dhi form, e.g. "
+                "dhi.models.hh_model_NNLOFix_13p6.model_default)"
+            )
+        if self.unblinded and self.asimov_data(config):
+            raise ValueError(
+                f"{family}: card '{card}' has an Asimov data_obs, so --unblinded would "
+                "report the expected limit as the observed one; there is no data to unblind"
+            )
+
+    @staticmethod
+    def asimov_data(config):
+        """Whether the card's data_obs is the Asimov sum of its backgrounds."""
+        return any(
+            isinstance(p, dict) and p.get("is_data") and p.get("is_asimov_data")
+            for p in config.get("processes", [])
+        )
+
+    def hh_model(self):
+        return self.get_config_data(self.this_card)[HH_MODEL_KEY].strip()
+
+    def card_flags(self):
+        config = self.get_config_data(self.this_card)
+        where = self.datacard_config_path(self.this_card)
+        return {flag: card_flag(config, flag, where) for flag in CARD_FLAGS}
 
     def card_has_work(self, card):
         return self.is_nonresonant(card)
 
     def store_parts(self):
-        return super().store_parts() + ("combined",)
+        # The blinding mode is part of the path: law takes an output that exists as done,
+        # so with one path for both a blinded run would return an unblinded result.
+        return super().store_parts() + (
+            "combined",
+            "unblinded" if self.unblinded else "blinded",
+        )
 
     def requires(self):
         if self.all_cards:
@@ -95,7 +230,8 @@ class NonResonantLimitsTask(CardTask):
         if self.all_cards:
             return {card: task.output() for card, task in self.card_tasks().items()}
         return {
-            # {era or "combined": {"expected": {quantile: limit}, "observed": limit or None}}
+            # {"limits": {era or "combined": {"expected": {quantile: limit},
+            # "observed": limit or None}}, ...}; see run()
             "limits": self.local_target("limits.json"),
             "datacards": law.LocalDirectoryTarget(self.datacards_dir(COMBINED_KEY)),
         }
@@ -105,6 +241,7 @@ class NonResonantLimitsTask(CardTask):
         combine needs real local files. Re-staged on every run, so the mirror never goes
         stale when CreateDatacardsTask reruns within the same version."""
         local_dir = self.datacards_dir(era)
+        self.check_staging_source(local_dir, [remote_target])
         local_target = law.LocalDirectoryTarget(local_dir)
         if local_target.exists():
             local_target.remove()
@@ -117,19 +254,20 @@ class NonResonantLimitsTask(CardTask):
             part.remove(silent=True)
         return local_dir
 
-    def era_card(self, era, card_dir, staging):
-        """The one datacard of an era: datacard_combined_signals.txt when the card keeps
-        every signal in one datacard, else the per-bin datacards of the top-level
-        directory combined into one (in `staging`)."""
+    def era_card(self, era, card_dir):
+        """The one datacard of an era, at the top of its directory: the maker writes
+        exactly one there for a card without parameters (datacard_combined_signals.txt,
+        or datacard_<first signal>.txt without keep_all_signal_hypothesis_into_single_-
+        datacard); the per-bin datacards are in subdirectories. Each top-level datacard
+        holds every bin with data_obs and the backgrounds, so more than one -- a stale
+        file -- would be double-counted if combined, and raises."""
         cards = sorted(glob.glob(os.path.join(card_dir, "*.txt")))
-        if not cards:
-            raise RuntimeError(f"no datacard in {card_dir} for era {era}")
-        if len(cards) == 1:
-            return cards[0]
-        return self.combine_cards(
-            [(f"b{i}", c) for i, c in enumerate(cards)],
-            os.path.join(staging, f"datacard_{era}.txt"),
-        )
+        if len(cards) != 1:
+            raise RuntimeError(
+                f"expected exactly one datacard at the top of {card_dir} for era {era}, "
+                f"found {len(cards)}: {', '.join(os.path.basename(c) for c in cards)}"
+            )
+        return cards[0]
 
     def combine_cards(self, named_cards, out_file):
         """combineCards.py of [(name, card)] into `out_file`. The cards are given by
@@ -141,68 +279,57 @@ class NonResonantLimitsTask(CardTask):
             subprocess.run(cmd, env=self.cmssw_env, stdout=f, check=True)
         return out_file
 
-    def asymptotic_limits(self, card, label):
-        """{"expected": {quantile: limit}, "observed": limit or None} of a datacard."""
-        with tempfile.TemporaryDirectory() as work:
-            workspace = os.path.join(work, "workspace.root")
-            cmd = ["text2workspace.py", os.path.abspath(card), "-o", workspace]
-            # A bin with no background makes text2workspace refuse the card. A card opts
-            # in to accepting it -- the integration CI, whose few events can leave a
-            # channel x category of an era without any background -- by setting
-            # allow_no_background; the analysis cards keep the check.
-            if self.get_config_data(self.this_card).get("allow_no_background", False):
-                cmd.append("--X-allow-no-background")
-            subprocess.run(
-                cmd,
-                env=self.cmssw_env,
-                cwd=work,
-                check=True,
+    def dhi_limits(self, datacard):
+        """The dhi task computing the limit of `datacard` at the SM point: its output, an
+        .npz, holds one record of the expected quantiles (and the observed limit)."""
+        return MergeUpperLimits(
+            version=self.version,
+            datacards=(os.path.abspath(datacard),),
+            hh_model=self.hh_model(),
+            pois=("r",),
+            scan_parameters=(tuple(SM_POINT.split(",")),),
+            unblinded=self.unblinded,
+        )
+
+    def configure_dhi(self, label):
+        """The settings of the dhi tasks built inside MergeUpperLimits, out of reach of
+        req(): --workflow, and allow_no_background, which lets text2workspace accept a
+        datacard bin (channel x category) with no background. Without it the check stays,
+        but it is made per datacard bin, not per histogram bin: a histogram bin without
+        background is not caught either way."""
+        set_dhi_workflow(self.workflow, tasks=DHI_LIMIT_WORKFLOWS)
+        if self.card_flags()["allow_no_background"]:
+            print(
+                f"WARNING: {self.get_task_family()}: {label}: text2workspace runs with "
+                "--X-allow-no-background (allow_no_background); a bin without background "
+                "enters the fit as a signal-only term"
             )
-            cmd = ["combine", "-M", "AsymptoticLimits", workspace, "-n", "_limits"]
-            if not self.unblinded:
-                cmd += ["--run", "blind"]
-            subprocess.run(cmd, env=self.cmssw_env, cwd=work, check=True)
-            (result,) = glob.glob(
-                os.path.join(work, "higgsCombine_limits.AsymptoticLimits.*.root")
-            )
-            limits = self.read_limits(result, observed=self.unblinded)
+            set_dhi_option("CreateWorkspace", "custom_args", "--X-allow-no-background")
+        else:
+            set_dhi_option("CreateWorkspace", "custom_args", None)
+
+    def limits_from_dhi(self, data, label):
+        """{"expected": {quantile: limit}, "observed": limit or None} of dhi's merged
+        limits `data` (a record array), checked by parse_limits. dhi leaves a quantile
+        combine did not compute NaN."""
+        values = []
+        if len(data):
+            record = data[0]
+            fields = data.dtype.names
+            pairs = list(DHI_QUANTILES)
+            if self.unblinded:
+                pairs.append((-1, "observed"))
+            for quantile, field in pairs:
+                if field in fields and math.isfinite(float(record[field])):
+                    values.append((quantile, float(record[field])))
+        limits = parse_limits(
+            values,
+            observed=self.unblinded,
+            tolerate=self.card_flags()["allow_incomplete_limits"],
+            where=f"{self.get_task_family()}: {label}",
+        )
         print(f"{self.get_task_family()}: {label}: {limits}")
         return limits
-
-    @staticmethod
-    def read_limits(path, observed=False):
-        """The limits combine wrote to `path`. A quantile combine did not compute is None,
-        with a warning, as dhi's UpperLimits.load_limits leaves it NaN: combine can exit 0
-        after a fit it could not finish -- likely at --test statistics, where the CI only
-        has to run the chain through. Raises only when there is no limit tree at all."""
-        ROOT = importROOT()
-        f = ROOT.TFile.Open(path)
-        if not f or f.IsZombie():
-            raise RuntimeError(f"cannot open the combine output {path}")
-        try:
-            tree = f.Get("limit")
-            if not tree:
-                raise RuntimeError(f"{path} holds no limit tree: the fit failed")
-            values = [(round(entry.quantileExpected, 3), entry.limit) for entry in tree]
-        finally:
-            f.Close()
-        expected = {}
-        for name, quantile in EXPECTED_QUANTILES.items():
-            matches = [v for q, v in values if abs(q - quantile) < 1e-3]
-            expected[name] = matches[0] if matches else None
-        observed_values = [v for q, v in values if q == -1]
-        missing = [f"expected {name}%" for name, v in expected.items() if v is None]
-        if observed and not observed_values:
-            missing.append("observed")
-        if missing:
-            print(
-                f"WARNING: {path}: combine did not compute the {', '.join(missing)} "
-                "limit(s); recorded as null (see combine's output above)"
-            )
-        return {
-            "expected": expected,
-            "observed": observed_values[0] if observed and observed_values else None,
-        }
 
     def run(self):
         if self.all_cards:
@@ -213,44 +340,55 @@ class NonResonantLimitsTask(CardTask):
             for task in self.requires().get_branch_tasks().values()
             if task.branch_data["card"] == self.this_card
         }
-        limits = {}
-        with tempfile.TemporaryDirectory() as staging:
-            era_cards = {
-                era: self.era_card(era, self.stage_datacards(era, output), staging)
-                for era, output in era_outputs.items()
-            }
-            for era, card in era_cards.items():
-                limits[era] = self.asymptotic_limits(card, era)
+        era_cards = {
+            era: self.era_card(era, self.stage_datacards(era, output))
+            for era, output in era_outputs.items()
+        }
 
-            # The cross-era combination is the one place a group era and its members
-            # cannot both appear: the group already *is* their combination, so a card
-            # built from both would count those events twice.
-            top_level = [e for e in self.get_top_level_eras() if e in era_cards]
-            if not top_level:
-                raise RuntimeError(
-                    "No datacards were found for any top-level era "
-                    f"({', '.join(self.get_top_level_eras())}), so there is no combined "
-                    "limit to write."
-                )
-            out_dc_dir = self.output()["datacards"]
-            if out_dc_dir.exists():
-                out_dc_dir.remove()
-            out_dc_dir.touch()
-            combined_card = self.combine_cards(
-                [(e, era_cards[e]) for e in top_level],
-                os.path.join(out_dc_dir.path, "datacard_combined.txt"),
+        # The cross-era combination is the one place a group era and its members
+        # cannot both appear: the group already *is* their combination, so a card
+        # built from both would count those events twice.
+        top_level = [e for e in self.get_top_level_eras() if e in era_cards]
+        if not top_level:
+            raise RuntimeError(
+                "No datacards were found for any top-level era "
+                f"({', '.join(self.get_top_level_eras())}), so there is no combined "
+                "limit to write."
             )
-            # With a single top-level era its own limit already is the combination.
-            limits[COMBINED_KEY] = (
-                limits[top_level[0]]
-                if len(top_level) == 1
-                else self.asymptotic_limits(combined_card, COMBINED_KEY)
-            )
+        out_dc_dir = self.output()["datacards"]
+        if out_dc_dir.exists():
+            out_dc_dir.remove()
+        out_dc_dir.touch()
+        combined_card = self.combine_cards(
+            [(e, era_cards[e]) for e in top_level],
+            os.path.join(out_dc_dir.path, "datacard_combined.txt"),
+        )
+
+        self.configure_dhi(self.this_card)
+        fits = {era: self.dhi_limits(card) for era, card in era_cards.items()}
+        # With a single top-level era its own limit already is the combination.
+        if len(top_level) > 1:
+            fits[COMBINED_KEY] = self.dhi_limits(combined_card)
+        merged = yield fits
+
+        limits = {
+            key: self.limits_from_dhi(target.load(formatter="numpy")["data"], key)
+            for key, target in merged.items()
+        }
+        if COMBINED_KEY not in limits:
+            limits[COMBINED_KEY] = limits[top_level[0]]
 
         self.output()["limits"].parent.touch()
         with open(self.output()["limits"].path, "w") as f:
             json.dump(
-                {"poi": "r", "blinded": not self.unblinded, "limits": limits},
+                {
+                    "poi": "r",
+                    "physics_model": self.hh_model(),
+                    "point": SM_POINT,
+                    "blinded": not self.unblinded,
+                    **self.card_flags(),
+                    "limits": limits,
+                },
                 f,
                 indent=2,
             )
