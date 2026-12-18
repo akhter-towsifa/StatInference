@@ -24,6 +24,7 @@ from .uncertainty import (
     ShapeUncertainty,
 )
 from .model import Model
+from .issues import ISSUE_CATEGORIES, DatacardIssues, fallback_reasons
 from .binner import Binner
 
 ROOT = importROOT()
@@ -177,6 +178,9 @@ class DatacardMaker:
         self._merged_away = {}
         self.shapes = {}
         self.signal_hists_by_key = {}
+        # Non-fatal problems met while building the card (dc_make/issues.py), written next
+        # to the datacards by writeIssues.
+        self.issues = DatacardIssues()
 
     def getBin(self, era, channel, category, return_name=True, return_index=True):
         name = f"{era}_{self.analysis}_{channel}_{category}"
@@ -566,7 +570,17 @@ class DatacardMaker:
         if shape_result is None:
             return False
         nominal_shape, shapes = shape_result
-        if self._canIgnoreLnNShape(nominal_shape, shapes):
+        can_ignore = self._canIgnoreLnNShape(nominal_shape, shapes)
+        self._noteUncertaintyDecision(
+            process.name,
+            era,
+            channel,
+            category,
+            self.model.paramStr(model_params) if model_params else "*",
+            unc_name,
+            "ignored" if can_ignore else UncertaintyType.shape.name,
+        )
+        if can_ignore:
             print(
                 f"Ignoring uncertainty {unc_name} for {proc} in {era} {channel} {category}"
             )
@@ -958,6 +972,20 @@ class DatacardMaker:
             # real central-value problem, so fall back to the nominal shape:
             # i.e. treat the systematic as having no effect in this bin.
             nominal = self.getShape(process, era, channel, category, model_params)
+            self._recordNominalFallback(
+                process,
+                era,
+                channel,
+                category,
+                param_str,
+                unc_name,
+                unc_scale,
+                solution,
+                final_integral,
+                nominal,
+                hist,
+                relevant_bins,
+            )
             for n in range(1, hist.GetNbinsX() + 1):
                 hist.SetBinContent(n, nominal.GetBinContent(n))
                 hist.SetBinError(n, nominal.GetBinError(n))
@@ -978,6 +1006,15 @@ class DatacardMaker:
             for n in range(0, hist.GetNbinsX() + 2):
                 hist.SetBinContent(n, 0.0)
                 hist.SetBinError(n, 0.0)
+            # an accepted nominal with a negative integral, as below; recorded with the
+            # integral it had before it was emptied
+            record = self._binRecord(process.name, era, channel, category, param_str)
+            record["integral"] = float(solution.integral)
+            self.issues.add(
+                "empty_nominals",
+                (process.name, era, channel, category, param_str),
+                record,
+            )
             return
 
         if not solution.accepted:
@@ -998,6 +1035,179 @@ class DatacardMaker:
                 f"Negative bins found in histogram for {channel}/{category}/{process.hist_name}"
                 + (f" (syst {unc_name}{unc_scale})" if unc_name and unc_scale else "")
             )
+
+        if solution.changed_bins:
+            self._recordRebalanced(
+                process,
+                era,
+                channel,
+                category,
+                param_str,
+                unc_name,
+                unc_scale,
+                solution,
+                hist,
+            )
+        if not unc_name and final_integral <= 0:
+            record = self._binRecord(process.name, era, channel, category, param_str)
+            record["integral"] = float(final_integral)
+            self.issues.add(
+                "empty_nominals",
+                (process.name, era, channel, category, param_str),
+                record,
+            )
+
+    def _binRecord(self, process_name, era, channel, category, param_str):
+        return {
+            "process": process_name,
+            "era": era,
+            "channel": channel,
+            "category": category,
+            "bin": self.getBin(era, channel, category, return_index=False),
+            "param": param_str,
+        }
+
+    def _recordNominalFallback(
+        self,
+        process,
+        era,
+        channel,
+        category,
+        param_str,
+        unc_name,
+        unc_scale,
+        solution,
+        final_integral,
+        nominal,
+        hist,
+        relevant_bins,
+    ):
+        """Record, and warn once, that a variation is replaced by the nominal shape. Nothing
+        is lost where both the nominal and the variation are empty (a process with no events
+        in the bin): recorded without a warning.
+
+        Called before the replacement, so `hist` still holds the variation as it was
+        checked (balanced in place where resolveNegativeBins accepted it)."""
+        direction = getattr(unc_scale, "name", str(unc_scale))
+        key = (process.name, era, channel, category, param_str, unc_name, direction)
+        if self.issues.get("nominal_fallbacks", key) is not None:
+            return
+        n_bins = hist.GetNbinsX()
+        reasons = fallback_reasons(solution, final_integral, process)
+        nominal_bins = [nominal.GetBinContent(n) for n in range(1, n_bins + 1)]
+        variation_bins = [hist.GetBinContent(n) for n in range(1, n_bins + 1)]
+        record = self._binRecord(process.name, era, channel, category, param_str)
+        record.update(
+            {
+                "uncertainty": unc_name,
+                "direction": direction,
+                "reasons": reasons,
+                "nominal_integral": sum(nominal_bins),
+                "variation_integral": float(solution.integral),
+                "variation_integral_after_balancing": float(final_integral),
+                "negative_bins": sorted(int(b) for b in solution.negative_bins),
+                "negative_bins_in_signal_bins": sorted(
+                    int(b) for b in solution.relevant_negative_bins
+                ),
+                "non_finite_bins": sorted(int(b) for b in solution.non_finite_bins),
+                "signal_bins": sorted(int(b) for b in relevant_bins),
+                "nominal_bins": nominal_bins,
+                "variation_bins": variation_bins,
+                "variation_errors": [hist.GetBinError(n) for n in range(1, n_bins + 1)],
+                # how the uncertainty entered the card in this bin (_noteUncertaintyDecision)
+                "treatment": None,
+                "empty_nominal": all(v == 0 for v in nominal_bins),
+                "empty_variation": all(v == 0 for v in variation_bins),
+            }
+        )
+        self.issues.add("nominal_fallbacks", key, record)
+        if record["empty_nominal"] and record["empty_variation"]:
+            return
+        print(
+            f"WARNING: {unc_name} {direction} of {process.name} in {era} {channel} "
+            f"{category} ({param_str}) is replaced by the nominal shape: "
+            f"{', '.join(reasons)} (variation integral {solution.integral:.6g}, "
+            f"nominal {record['nominal_integral']:.6g})"
+        )
+
+    def _recordRebalanced(
+        self,
+        process,
+        era,
+        channel,
+        category,
+        param_str,
+        unc_name,
+        unc_scale,
+        solution,
+        hist,
+    ):
+        """Record a nominal or varied shape whose negative bins resolveNegativeBins set to
+        zero and balanced against other bins (accepted, changed in place)."""
+        direction = getattr(unc_scale, "name", str(unc_scale)) if unc_scale else None
+        key = (process.name, era, channel, category, param_str, unc_name, direction)
+        n_bins = hist.GetNbinsX()
+        record = self._binRecord(process.name, era, channel, category, param_str)
+        record.update(
+            {
+                "uncertainty": unc_name,
+                "direction": direction,
+                "negative_bins": sorted(int(b) for b in solution.negative_bins),
+                "changed_bins": sorted(int(b) for b in solution.changed_bins),
+                "integral": float(solution.integral),
+                "bins_after": [hist.GetBinContent(n) for n in range(1, n_bins + 1)],
+            }
+        )
+        self.issues.add("negative_bins_rebalanced", key, record)
+
+    def _noteUncertaintyDecision(
+        self, proc, era, channel, category, param_str, unc_name, treatment
+    ):
+        """How an uncertainty entered the card in a bin: its type there (shape or lnN), or
+        "ignored" (below the lnN threshold). Ignored ones are listed; where a direction of
+        the uncertainty fell back to the nominal, the fallback records the decision."""
+        if treatment == "ignored":
+            record = self._binRecord(proc, era, channel, category, param_str)
+            record["uncertainty"] = unc_name
+            self.issues.add(
+                "ignored_uncertainties",
+                (proc, era, channel, category, param_str, unc_name),
+                record,
+            )
+        for direction in (UncertaintyScale.Up.name, UncertaintyScale.Down.name):
+            key = (proc, era, channel, category, param_str, unc_name, direction)
+            record = self.issues.get("nominal_fallbacks", key)
+            if record is not None:
+                record["treatment"] = treatment
+
+    def issueParamStrs(self):
+        """The parameter points this card is built for (they name its issues file)."""
+        if self.keep_all_signal_hypothesis_into_single_datacard:
+            return []
+        return [
+            self.model.paramStr(p.params)
+            for p in self.processes.values()
+            if p.is_signal
+        ]
+
+    def writeIssues(self, output):
+        """Every recorded issue, as one JSON file next to the datacards (dc_make/issues.py)."""
+        path = self.issues.write(output, self.issueParamStrs())
+        summary = self.issues.summary()
+        n_fallbacks = summary["nominal_fallbacks"]
+        n_with_events = summary["nominal_fallbacks_with_events"]
+        print(
+            f"{n_fallbacks} shape variation(s) replaced by the nominal shape "
+            f"({n_with_events} with events, {n_fallbacks - n_with_events} of processes "
+            f"with no events in the bin); "
+            + ", ".join(
+                f"{summary[c]} {c}"
+                for c in ISSUE_CATEGORIES
+                if c != "nominal_fallbacks"
+            )
+            + f"; listed in {path}"
+        )
+        return path
 
     def anySignalHasShape(self, model_params, era, channel, category):
         """Whether *any* signal at this parameter point has a shape in this bin.
@@ -1096,6 +1306,17 @@ class DatacardMaker:
                 print(
                     f"Skipping {process.name} in {era}/{channel}/{category}: no signal shape found"
                 )
+                self.issues.add(
+                    "skipped_signals",
+                    (process.name, era, channel, category),
+                    self._binRecord(
+                        process.name,
+                        era,
+                        channel,
+                        category,
+                        self.model.paramStr(process.params),
+                    ),
+                )
                 return
             model_params = process.params
             param_str = self.model.paramStr(model_params)
@@ -1156,6 +1377,8 @@ class DatacardMaker:
         """
         used = set(self.cb.syst_name_set())
         unused = [name for name in self.uncertainties if name not in used]
+        for name in unused:
+            self.issues.add("unused_uncertainties", (name,), {"uncertainty": name})
         if unused:
             print(
                 f"WARNING: {len(unused)} configured uncertainty(ies) were added to no bin "
@@ -1341,6 +1564,15 @@ class DatacardMaker:
                 if isMVLnUnc
                 else unc_to_apply.canIgnore(self.ignorelnNThr)
             )
+            self._noteUncertaintyDecision(
+                proc,
+                era,
+                channel,
+                category,
+                self.model.paramStr(model_params) if model_params else "*",
+                unc_name,
+                "ignored" if can_ignore else unc_to_apply.type.name,
+            )
             if can_ignore:
                 print(
                     f"Ignoring uncertainty {unc_name} for {proc} in {era} {channel} {category}"
@@ -1442,10 +1674,20 @@ class DatacardMaker:
                     unc_to_apply = unc.resolveType(
                         nominal_shape, shapes, self.autolnNThr, self.asymlnNThr
                     )
-                    if (
+                    can_ignore = (
                         isMVLnUnc
                         and unc_to_apply.canIgnore(unc_value, self.ignorelnNThr)
-                    ) or (not isMVLnUnc and unc_to_apply.canIgnore(self.ignorelnNThr)):
+                    ) or (not isMVLnUnc and unc_to_apply.canIgnore(self.ignorelnNThr))
+                    self._noteUncertaintyDecision(
+                        base_name,
+                        era,
+                        channel,
+                        category,
+                        self.model.paramStr(params) if params else "*",
+                        unc_name,
+                        "ignored" if can_ignore else unc_to_apply.type.name,
+                    )
+                    if can_ignore:
                         continue
 
                     systMap = (
@@ -1584,6 +1826,7 @@ class DatacardMaker:
             if verbose > 0:
                 self.cb.PrintAll()
             self.writeDatacards(output)
+            self.writeIssues(output)
         finally:
             for file in self.input_files.values():
                 file.Close()
